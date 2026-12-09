@@ -8,6 +8,156 @@ import {
 import { deriveHistoricalWaterTemperatureProfile, HistoricalWaterTemperatureObservation } from './waterTemperatureHistory';
 import { getAmsterdamDateKey, getAmsterdamHour, parseAppTimestamp } from '../utils/dateTime';
 
+/**
+ * Compacte KNMI/Keijman-benadering voor de uurlijkse warmtebalans van
+ * goed gemengd zoet water. De meteorologische invoer komt uit de bestaande
+ * Open-Meteo-cache; er wordt geen extra historische API-aanvraag gedaan.
+ *
+ * De KNMI-relatieve zonneschijnduur wordt benaderd met 1 - cloudCover/100,
+ * terwijl de gemeten inkomende kortgolvige straling rechtstreeks wordt gebruikt.
+ * Dit is een praktische benadering van de KNMI-parameterisatie, geen exacte
+ * reproductie van de oorspronkelijke stationsberekening.
+ */
+const STEFAN_BOLTZMANN = 5.670374419e-8;
+const WATER_VOLUMETRIC_HEAT_CAPACITY = 1000 * 4186;
+const WATER_SURFACE_ALBEDO = 0.06;
+const PSYCHROMETRIC_CONSTANT_HPA_PER_C = 0.66;
+
+function saturationVapourPressureHpa(temperatureC: number): number {
+  return 6.112 * Math.exp((17.67 * temperatureC) / (temperatureC + 243.5));
+}
+
+/** Stull-benadering; geldig voor normale buitenluchtcondities (RH circa 5–99%). */
+function estimateWetBulbTemperatureC(temperatureC: number, relativeHumidity: number): number {
+  const rh = Math.max(5, Math.min(99, relativeHumidity));
+  return temperatureC * Math.atan(0.151977 * Math.sqrt(rh + 8.313659))
+    + Math.atan(temperatureC + rh)
+    - Math.atan(rh - 1.676331)
+    + 0.00391838 * Math.pow(rh, 1.5) * Math.atan(0.023101 * rh)
+    - 4.686035;
+}
+
+interface KnmiKeijmanForcing {
+  equilibriumTemperatureC: number;
+  timeConstantHours: number;
+}
+
+function calculateKnmiKeijmanForcing(
+  sample: WeatherHourlyForecast,
+  waterDepthM: number
+): KnmiKeijmanForcing | null {
+  const airC = sample.temperature;
+  const windKmh = sample.windSpeed;
+  const cloudCover = sample.cloudCover;
+  const shortwave = sample.shortwaveRadiation;
+  if (!Number.isFinite(airC) || airC < -30 || airC > 55 ||
+      !Number.isFinite(windKmh) || windKmh < 0 || windKmh > 200 ||
+      !Number.isFinite(cloudCover) || cloudCover < 0 || cloudCover > 100 ||
+      typeof shortwave !== 'number' || !Number.isFinite(shortwave) || shortwave < 0 || shortwave > 1600 ||
+      !Number.isFinite(waterDepthM) || waterDepthM <= 0) return null;
+
+  let relativeHumidity: number | null = null;
+  if (typeof sample.relativeHumidity === 'number' &&
+      Number.isFinite(sample.relativeHumidity) &&
+      sample.relativeHumidity >= 0 && sample.relativeHumidity <= 100) {
+    relativeHumidity = sample.relativeHumidity;
+  } else if (typeof sample.dewPoint === 'number' &&
+      Number.isFinite(sample.dewPoint) && sample.dewPoint >= -50 && sample.dewPoint <= 50) {
+    relativeHumidity = 100 * saturationVapourPressureHpa(sample.dewPoint) /
+      saturationVapourPressureHpa(airC);
+  }
+  if (relativeHumidity === null || relativeHumidity < 5 || relativeHumidity > 100) return null;
+
+  const wetBulbC = estimateWetBulbTemperatureC(airC, relativeHumidity);
+  const airK = airC + 273.15;
+  const wetBulbK = wetBulbC + 273.15;
+  if (airK <= 0 || wetBulbK <= 0) return null;
+
+  // Dampspanning en helling worden in hPa berekend (numeriek gelijk aan mbar).
+  const actualVapourPressureHpa = saturationVapourPressureHpa(airC) * relativeHumidity / 100;
+  const wetBulbSaturationPressure = saturationVapourPressureHpa(wetBulbC);
+  const saturationSlope = 4098 * wetBulbSaturationPressure /
+    Math.pow(wetBulbC + 237.3, 2);
+  const sunshineFractionProxy = 1 - cloudCover / 100;
+  const incomingShortwaveNet = (1 - WATER_SURFACE_ALBEDO) * shortwave;
+
+  // KNMI W.R. 82-1, vergelijking (16), met gemeten kortgolvige straling
+  // in plaats van de afgeleide extraterrestrische stralingscomponent.
+  const longwaveLossAtWetBulb = STEFAN_BOLTZMANN * Math.pow(airK, 4)
+    * (0.47 - 0.067 * Math.sqrt(actualVapourPressureHpa))
+    * (0.2 + 0.8 * sunshineFractionProxy);
+  const longwaveTemperatureCorrection = 4 * STEFAN_BOLTZMANN
+    * Math.pow(airK, 3) * (wetBulbC - airC);
+  const netRadiationAtWetBulb = incomingShortwaveNet
+    - longwaveLossAtWetBulb + longwaveTemperatureCorrection;
+
+  // Sweers-windfunctie zoals toegepast in KNMI W.R. 82-1:
+  // Lv*f(u) = 4.4 + 1.82*u10 (W m-2 hPa-1).
+  const windFunction = 4.4 + 1.82 * (windKmh / 3.6);
+  const heatExchangeCoefficient = 4 * STEFAN_BOLTZMANN * Math.pow(wetBulbK, 3)
+    + windFunction * (saturationSlope + PSYCHROMETRIC_CONSTANT_HPA_PER_C);
+  if (!Number.isFinite(heatExchangeCoefficient) || heatExchangeCoefficient <= 0) return null;
+
+  const equilibriumTemperatureC = wetBulbC + netRadiationAtWetBulb / heatExchangeCoefficient;
+  const timeConstantHours = WATER_VOLUMETRIC_HEAT_CAPACITY * waterDepthM /
+    heatExchangeCoefficient / 3600;
+  if (!Number.isFinite(equilibriumTemperatureC) ||
+      !Number.isFinite(timeConstantHours) || timeConstantHours <= 0) return null;
+
+  return {
+    equilibriumTemperatureC: Math.max(-2, Math.min(40, equilibriumTemperatureC)),
+    timeConstantHours,
+  };
+}
+
+/**
+ * Integreert de Keijman-relaxatievergelijking over de beschikbare uren.
+ * Geen ontbrekende uren worden ingevuld: een gat groter dan 3 uur maakt
+ * deze modelrun ongeldig en laat de bestaande conservatieve fallback intact.
+ */
+function runKnmiKeijmanModel(
+  initialWaterTemperatureC: number,
+  weather: WeatherHourlyForecast[],
+  waterDepthM: number,
+  initialTimestampMs?: number
+): { temperatureC: number; sampleCount: number } | null {
+  if (!Number.isFinite(initialWaterTemperatureC) ||
+      !Number.isFinite(waterDepthM) || waterDepthM <= 0 || weather.length < 6) return null;
+
+  const ordered = [...weather].sort((a, b) =>
+    (parseAppTimestamp(a.time)?.getTime() ?? Number.POSITIVE_INFINITY) -
+    (parseAppTimestamp(b.time)?.getTime() ?? Number.POSITIVE_INFINITY)
+  );
+  const firstTimestamp = parseAppTimestamp(ordered[0].time)?.getTime() ?? Number.NaN;
+  if (!Number.isFinite(firstTimestamp)) return null;
+
+  let waterTemperature = initialWaterTemperatureC;
+  let previousTimestamp = Number.isFinite(initialTimestampMs)
+    ? initialTimestampMs as number
+    : firstTimestamp - 3600000;
+  let sampleCount = 0;
+
+  for (const sample of ordered) {
+    const timestamp = parseAppTimestamp(sample.time)?.getTime() ?? Number.NaN;
+    if (!Number.isFinite(timestamp) || timestamp <= previousTimestamp) continue;
+    const elapsedHours = (timestamp - previousTimestamp) / 3600000;
+    if (elapsedHours > 3.25) return null;
+
+    const forcing = calculateKnmiKeijmanForcing(sample, waterDepthM);
+    if (!forcing) return null;
+    const response = 1 - Math.exp(-elapsedHours / forcing.timeConstantHours);
+    waterTemperature += (forcing.equilibriumTemperatureC - waterTemperature) * response;
+    // Fysieke grens voor vloeibaar zoet water; bewust géén 4°C-vloer.
+    waterTemperature = Math.max(0, Math.min(35, waterTemperature));
+    previousTimestamp = timestamp;
+    sampleCount++;
+  }
+
+  return sampleCount >= 6
+    ? { temperatureC: waterTemperature, sampleCount }
+    : null;
+}
+
 export interface ThermalAnalysisOptions {
   location?: FishingLocation;
   userMeasuredWaterTemp?: number | null;
@@ -362,6 +512,7 @@ export function analyzeWaterThermalDevelopment(
   let estimatedRange: [number, number] | null = null;
   let usedMeasuredAnchor = false;
   let measurementAgeHours: number | null = null;
+  let usedKnmiKeijmanModel = false;
 
   if (anchor && measuredTemp !== null) {
     estimatedWaterTemp = measuredTemp;
@@ -377,7 +528,28 @@ export function analyzeWaterThermalDevelopment(
     weatherCoverageRatio = coverage;
     // Alleen een weer-gestuurde extrapolatie als het grootste deel van de periode
     // sinds de meting door uurlijkse data wordt afgedekt. Geen ontbrekende dagen invullen.
-    if (isDepthKnown && elapsedSinceAnchorHours <= 96 && coverage >= 0.65 && orderedWeather.length >= Math.min(6, expectedHours)) {
+    const knmiResult = isDepthKnown && elapsedSinceAnchorHours <= 96 && coverage >= 0.65
+      ? runKnmiKeijmanModel(anchor.temperature, orderedWeather, depth, anchor.timestampMs)
+      : null;
+    const knmiCoverage = expectedHours > 0 && knmiResult
+      ? knmiResult.sampleCount / expectedHours
+      : 0;
+
+    if (knmiResult && knmiCoverage >= 0.65 &&
+        knmiResult.sampleCount >= Math.min(6, expectedHours)) {
+      estimatedWaterTemp = Math.round(knmiResult.temperatureC * 10) / 10;
+      const uncertainty = 0.55 + elapsedSinceAnchorHours * 0.009 + (knmiCoverage < 0.85 ? 0.45 : 0);
+      estimatedRange = [
+        Math.round((knmiResult.temperatureC - uncertainty) * 10) / 10,
+        Math.round((knmiResult.temperatureC + uncertainty) * 10) / 10,
+      ];
+      usedMeasuredAnchor = true;
+      usedKnmiKeijmanModel = true;
+    } else if (isDepthKnown && elapsedSinceAnchorHours <= 96 && coverage >= 0.65 &&
+        orderedWeather.length >= Math.min(6, expectedHours)) {
+      // Compatibiliteitsfallback voor oudere caches waarin vochtigheid of
+      // kortgolvige straling ontbreekt. Complete weerdata gebruikt hierboven
+      // de KNMI/Keijman-warmtebalans.
       let waterTemp = anchor.temperature;
       // Alleen een expliciet bekende waterdiepte bepaalt de thermische tijdconstante.
       // Bij onbekende diepte wordt geen standaarddiepte verzonnen.
@@ -469,16 +641,36 @@ export function analyzeWaterThermalDevelopment(
     }
     const weatherEstimate = baseAirEquilibrium + solarBonus;
     let rawEstimate = weatherEstimate;
-    if (anchor && !isDepthKnown && anchorAgeHours !== null && anchorAgeHours <= 96) {
+    const profileWeather = past72hForecasts.slice().sort((a, b) =>
+      (parseAppTimestamp(a.time)?.getTime() ?? Number.POSITIVE_INFINITY) -
+      (parseAppTimestamp(b.time)?.getTime() ?? Number.POSITIVE_INFINITY)
+    );
+    const profileInitialTimestamp = profileWeather.length
+      ? (parseAppTimestamp(profileWeather[0].time)?.getTime() ?? Number.NaN) - 3600000
+      : Number.NaN;
+    const profileKnmiResult = historicalProfile && isDepthKnown && hasPast72h
+      ? runKnmiKeijmanModel(
+          historicalProfile.baselineC,
+          profileWeather,
+          depth,
+          profileInitialTimestamp
+        )
+      : null;
+    const profileKnmiCoverage = profileKnmiResult
+      ? profileKnmiResult.sampleCount / Math.max(1, profileWeather.length)
+      : 0;
+
+    if (profileKnmiResult && profileKnmiCoverage >= 0.85) {
+      // Een seizoensprofiel uit echte metingen op dezelfde meetdiepte levert
+      // de beginconditie; de weerhistorie werkt die toestand fysisch bij.
+      rawEstimate = profileKnmiResult.temperatureC;
+      usedKnmiKeijmanModel = true;
+    } else if (anchor && !isDepthKnown && anchorAgeHours !== null && anchorAgeHours <= 96) {
       // Bij onbekende diepte blijft een recente lokale meting het startpunt.
-      // De verandering in het weer sinds de voorafgaande 72 uur wordt op het
-      // meetanker toegepast; er wordt geen diepte aangenomen.
       rawEstimate = anchor.temperature + (weatherEstimate - past72Avg);
       usedMeasuredAnchor = true;
     } else if (historicalProfile) {
-      // Het seizoensprofiel vormt de starttoestand. Alleen de afwijking van het
-      // actuele weer ten opzichte van de voorafgaande 72u-luchtgemiddelde wordt
-      // toegevoegd. Zo ontstaat geen extra, ongekalibreerde mengcoëfficiënt.
+      // Conservatieve fallback voor oudere weer-caches zonder alle KNMI-invoer.
       rawEstimate = historicalProfile.baselineC + (weatherEstimate - past72Avg);
     }
     estimatedWaterTemp = Math.round(rawEstimate * 10) / 10;
@@ -511,6 +703,11 @@ export function analyzeWaterThermalDevelopment(
     estimatedRange = [historicalProfile.lowerC, historicalProfile.upperC];
     summaryRationale = 'Onvoldoende voorafgaande weershistorie; de temperatuur is daarom uitsluitend gebaseerd op het seizoensprofiel uit echte historische metingen.';
     surfaceVsBulkNote = 'Historisch seizoensprofiel geeft een referentie voor dit watertype/deze stek, maar beschrijft geen actuele oppervlaktelaag of waterkolom.';
+  }
+
+  if (usedKnmiKeijmanModel) {
+    summaryRationale += ' De uurlijkse warmteontwikkeling is berekend met de KNMI/Keijman-relaxatiemethode op basis van straling, luchtvochtigheid, wind en waterdiepte.';
+    surfaceVsBulkNote += ' De berekening is een compacte, goed-gemengd-waterbenadering; lokale seizoensmetingen op de gekozen meetdiepte blijven leidend voor zomer- en winterstratificatie.';
   }
 
   if (evaporationPotential !== 'onbekend') {
