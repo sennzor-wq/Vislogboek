@@ -2915,3 +2915,32 @@ De watertemperatuurverbetering mag worden voortgezet, maar uitsluitend binnen de
 Er is met dit besluit **geen toestemming gegeven om direct runtimecode te wijzigen of te mergen**. Eerst moet het herziene rekenmodel met concrete formule, invoervelden, minimale historische horizon, onzekerheidsbehandeling en test-/validatiecriteria ter beoordeling worden voorgelegd. Pas na expliciete goedkeuring volgt implementatie. De experimentele vijflagenimplementatie wordt niet opnieuw geïntroduceerd.
 
 **Hervattingspunt:** inspecteer de actuele code op de herstelde `main`, beperk de analyse tot de bestaande watertemperatuurberekening en de KNMI-referentiemethode, en werk een compact rekenmodelvoorstel uit. Geen brede nieuwe literatuurverkenning, geen meerlagenengine en geen grootschalige historische data-aanvraag.
+
+
+## Compact KNMI/Keijman-watertemperatuurmodel — implementatie in voorbereiding
+
+De eigenaar heeft op 9 december 2026 expliciet opdracht gegeven de compacte KNMI/Keijman-aanpak in de bestaande watertemperatuurketen uit te voeren en rekening te houden met lokale metingen die gedurende het hele jaar worden verzameld.
+
+### Uitgevoerde ontwerpkeuzes
+
+- De bestaande `waterThermalEngine` blijft de enige rekenketen; geen parallelle engine of extra API-aanvraag.
+- De bestaande directe lokale meting blijft leidend. Een eerdere lokale meting blijft het startanker wanneer de bestaande weersdekking dit verantwoord ondersteunt.
+- De uurlijkse berekening gebruikt de KNMI/Keijman-relaxatievergelijking met een warmte-evenwichtstemperatuur en een diepteafhankelijke tijdconstante.
+- Invoer: bestaande Open-Meteo-uurlijkse luchttemperatuur, relatieve vochtigheid (of dauwpunt), windsnelheid op 10 m, bewolking als proxy voor relatieve zonneschijnduur en gemeten inkomende kortgolvige straling.
+- De bestaande weerscache en horizon (`past_days=3`) blijven ongewijzigd. Ontbrekende uren of benodigde variabelen worden niet ingevuld; dan blijft de bestaande conservatieve fallback actief.
+- Als geen recente meting beschikbaar is, kan het bestaande historische seizoensprofiel uit echte lokale metingen de beginconditie leveren. Dit profiel gebruikt doelmaand ± één maand en vergelijkt uitsluitend dezelfde meetdiepte. Jaar-rond meten bouwt zo geleidelijk een profiel op voor alle seizoenen.
+- Het model forceert geen 4 °C-vloer. Het zoetwaterdichtheidsmaximum rond 4 °C verklaart mogelijke winterse inversie, maar zonder verticale meetreeks kan de feitelijke stratificatie op een stek niet uit luchttemperatuur worden afgeleid. Dieptegematchte seizoensmetingen blijven hiervoor de lokale referentie.
+- De oorspronkelijke KNMI/Keijman-methode is een goed-gemengd-watermodel. De implementatie is daarom een compacte benadering; geen claim dat lokale stratificatie of nauwkeurigheid al empirisch bewezen is.
+
+### Wetenschappelijke referenties en beperkingen
+
+- KNMI, H.A.R. de Bruin, *The energy balance of the earth's surface: a practical approach*, W.R. 82-1, hoofdstuk VI, vergelijkingen (1)–(4), (10), (16) en (17): https://cdn.knmi.nl/knmi/pdf/bibliotheek/knmipubWR/WR82-01.pdf
+- KNMI, *Neerslag en verdamping*, §4.2.2, Keijman-model en de exponentiële relaxatievergelijking: https://cdn.knmi.nl/knmi/pdf/bibliotheek/knmipubDIV/Neerslag_en_verdamping.pdf
+- De KNMI-verificatie noemt incidentele afwijkingen van 1 °C of meer en waarschuwt dat de methode bedoeld is voor goed gemengd water. De groene softwaretests bewijzen dus geen nauwkeurigheid voor een individuele visstek.
+
+### Status en acceptatie
+
+- Implementatie en regressietests worden in één wijzigingscommit voorbereid op `feature/knmi-keijman-water-model`.
+- De testset controleert lokale meetankers, zonnestralingsinvloed, seizoensprofiel op meetdiepte en fallback bij ontbrekende invoer.
+- Na uitvoering worden CI-resultaten, typecheck en productiebuild apart gerapporteerd. Praktijkvalidatie begint pas zodra de eigenaar gedurende het jaar echte metingen vastlegt.
+- De bestaande prognosescore, UI, database, gebruikersdata en externe weersaanvraag worden niet gewijzigd.

@@ -190,6 +190,11 @@ export function deriveHistoricalWaterTemperatureProfile(
   const targetMonth = /^\d{4}-\d{2}-\d{2}$/.test(targetDate) ? Number(targetDate.slice(5, 7)) : Number.NaN;
   if (!Number.isFinite(targetTime) || !Number.isInteger(targetMonth) || targetMonth < 1 || targetMonth > 12) return null;
 
+  // Seizoensprofiel: metingen uit de doelmaand en aangrenzende maanden worden
+  // per locatie en meetdiepte vergeleken. Jaar-rond meten bouwt zo een lokale
+  // seizoenscurve op; verschillende dieptes worden nooit ongemerkt samengevoegd.
+  // Het zoetwaterdichtheidsmaximum rond 4°C is geen universele temperatuurvloer:
+  // winterse inversie/stratificatie moet uit metingen op de relevante diepte blijken.
   const seen = new Set<string>();
   const valid = observations.filter((observation) => {
     if (observation.isBenchmark === true) return false;

@@ -89,6 +89,9 @@ jobs:
       - name: Water thermal coupling tests
         run: bun run tsx test-water-thermal-coupling.ts
 
+      - name: KNMI/Keijman water temperature model tests
+        run: bun run tsx test-knmi-keijman-water-model.ts
+
       - name: Water temperature learning tests
         run: bun run tsx test-water-temperature-learning.ts
 
