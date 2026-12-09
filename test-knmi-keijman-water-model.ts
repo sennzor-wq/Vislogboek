@@ -85,7 +85,9 @@ assert(sunny.estimatedWaterTemp !== null && sunny.estimatedWaterTemp > 15,
   'De warmtebalans werkt een lokale startmeting geleidelijk bij');
 assert(sunny.summaryRationale.includes('KNMI/Keijman'),
   'Complete uurlijkse weerdata activeert de KNMI/Keijman-berekening');
-assert(noSun.estimatedWaterTemp !== null && sunny.estimatedWaterTemp > noSun.estimatedWaterTemp + 0.5,
+const sunnyTemp = sunny.estimatedWaterTemp;
+const noSunTemp = noSun.estimatedWaterTemp;
+assert(noSunTemp !== null && sunnyTemp !== null && sunnyTemp > noSunTemp + 0.5,
   'Meer inkomende zonnestraling geeft bij gelijke overige omstandigheden meer warmteopname');
 
 const seasonalMeasurements: HistoricalWaterTemperatureObservation[] = [
