@@ -84,7 +84,8 @@ function makeMeasuredSessions(
 function makeForecasts(
   startIso: string,
   endIso: string,
-  airTemperature: number
+  airTemperature: number,
+  daytimeDiffuseShortwave = 0
 ): WeatherHourlyForecast[] {
   const start = new Date(startIso).getTime();
   const end = new Date(endIso).getTime();
@@ -96,7 +97,10 @@ function makeForecasts(
       temperature: airTemperature,
       relativeHumidity: 75,
       dewPoint: airTemperature - 4,
-      shortwaveRadiation: 0,
+      // Overcast skies still provide diffuse shortwave radiation during daylight.
+      shortwaveRadiation: new Date(timestamp).getUTCHours() >= 5 && new Date(timestamp).getUTCHours() <= 19
+        ? daytimeDiffuseShortwave
+        : 0,
       pressure: 1015,
       windSpeed: 0,
       windDirection: 0,
@@ -126,7 +130,7 @@ function toHistory(sessions: FishingSession[]): HistoricalWaterTemperatureObserv
 }
 
 const targetDate = '2026-06-09';
-const forecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 22);
+const forecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 22, 150);
 const sessions = makeMeasuredSessions();
 const latestMeasuredWaterTemp = measuredWaterTemps[measuredWaterTemps.length - 1];
 
@@ -163,7 +167,7 @@ assert(warmResult.anchorAgeHours === 72 && (warmResult.weatherCoverageRatio ?? 0
 
 // Cooling case: a warm measured water mass is exposed to three days of colder air.
 const coolingSessions = makeMeasuredSessions([14.0, 15.0, 16.0, 17.0, 17.5, 18.0]);
-const coolingForecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 12);
+const coolingForecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 12, 65);
 const coolingTruth = syntheticReference(18, 12, 72);
 const coolingResult = analyzeWaterThermalDevelopment(targetDate, coolingForecast, {
   location,
@@ -187,7 +191,7 @@ const profileSessions = makeMeasuredSessions(
   [13.8, 14.0, 14.1, 14.2, 14.3, 14.4],
   [14.0, 14.0, 14.0, 14.0, 14.0, 14.0]
 );
-const profileForecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 14.15);
+const profileForecast = makeForecasts('2026-06-06T13:00:00Z', '2026-06-09T23:00:00Z', 14.15, 110);
 const profileReference = 14.15;
 const profileResult = analyzeWaterThermalDevelopment(targetDate, profileForecast, {
   location,
